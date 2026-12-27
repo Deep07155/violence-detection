@@ -1,17 +1,23 @@
-"""Streamlit front-end for the Real-Life Violence Detection API.
+"""Violence detection: one Streamlit app, no API server.
 
-Run:  streamlit run frontend/app.py
+Run:  streamlit run streamlit_app.py
 """
 import html
 import json
 import os
+import tempfile
 import time
+from pathlib import Path
+
+import numpy as np
 
 import plotly.graph_objects as go
-import requests
 import streamlit as st
 
-DEFAULT_API = os.getenv("API_URL", "http://localhost:8000")
+from backend.config import CLASSES, MODEL_PATH
+from backend.model_service import ViolenceModel
+from backend.video_utils import build_sequences
+
 RED, GREEN, INDIGO = "#ef4444", "#22c55e", "#6366f1"
 
 st.set_page_config(page_title="Violence Detection AI", page_icon="🛡️", layout="wide")
@@ -69,28 +75,50 @@ st.session_state.setdefault("error", None)
 
 
 # ----------------------------------------------------------------------------- helpers
-@st.cache_data(ttl=5, show_spinner=False)
-def check_health(api_url: str):
+@st.cache_resource(show_spinner="Loading the model…")
+def load_model():
+    model = ViolenceModel(MODEL_PATH)
+    model.load()
+    return model
+
+
+def run_predict(file, threshold: float) -> dict:
+    """Does what POST /predict did in backend/main.py."""
+    t0 = time.perf_counter()
+    data = file.getvalue()
+    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(file.name).suffix.lower()) as tmp:
+        tmp.write(data)
     try:
-        r = requests.get(f"{api_url}/health", timeout=4)
-        r.raise_for_status()
-        return r.json()
-    except Exception as e:  # noqa: BLE001
-        return {"error": str(e)}
+        meta, whole, segs = build_sequences(tmp.name)
+    finally:
+        os.remove(tmp.name)
 
+    probs = load_model().predict(np.stack([whole] + [seq for _, _, seq in segs]))
+    scores = [float(p[CLASSES.index("Violence")]) for p in probs]
+    p = scores[0]
 
-def call_predict(api_url: str, file, threshold: float):
-    files = {"file": (file.name, file.getvalue(), file.type or "video/mp4")}
-    r = requests.post(f"{api_url}/predict", files=files, params={"threshold": threshold}, timeout=600)
-    if r.status_code != 200:
-        try:
-            detail = r.json().get("detail", r.text)
-        except Exception:  # noqa: BLE001
-            detail = r.text
-        if isinstance(detail, list):  # FastAPI validation errors
-            detail = "; ".join(str(d.get("msg", d)) for d in detail)
-        raise RuntimeError(f"{detail} (HTTP {r.status_code})")
-    return r.json()
+    def label(v):
+        return "Violence" if v >= threshold else "NonViolence"
+
+    return {
+        "filename": file.name,
+        "label": label(p),
+        "is_violent": p >= threshold,
+        "confidence": round(p if p >= threshold else 1 - p, 4),
+        "probabilities": {"NonViolence": round(1 - p, 4), "Violence": round(p, 4)},
+        "threshold": threshold,
+        "video": {
+            "width": meta.width, "height": meta.height, "fps": round(meta.fps, 2),
+            "total_frames": meta.total_frames, "duration_seconds": round(meta.duration, 2),
+            "size_mb": round(len(data) / (1024 * 1024), 2),
+        },
+        "segments": [
+            {"index": i, "start_seconds": round(a / meta.fps, 2), "end_seconds": round(b / meta.fps, 2),
+             "label": label(v), "violence_probability": round(v, 4)}
+            for i, ((a, b, _), v) in enumerate(zip(segs, scores[1:]))
+        ],
+        "processing_time_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
 
 
 def fmt_time(sec: float) -> str:
@@ -147,22 +175,15 @@ def metric(col, value, key):
 # ----------------------------------------------------------------------------- sidebar
 with st.sidebar:
     st.markdown("### ⚙️ Settings")
-    api_url = st.text_input("API URL", DEFAULT_API, help="Where the FastAPI server is running").rstrip("/")
     threshold = st.slider("Violence threshold", 0.05, 0.95, 0.50, 0.05,
                           help="A video is flagged as Violence when P(Violence) ≥ this value. "
                                "Lower = more sensitive (more false alarms).")
 
-    health = check_health(api_url)
-    if "error" in health:
-        st.error("🔴 API unreachable")
-        st.caption(f"Start it with:\n`uvicorn backend.main:app --port 8000`")
-    elif health.get("model_loaded"):
-        st.success("🟢 API online · model loaded")
-    else:
-        st.warning("🟠 API online but model NOT loaded — check server logs")
-    if st.button("↻ Re-check connection", use_container_width=True):
-        check_health.clear()
-        st.rerun()
+    try:
+        load_model()
+        st.success("🟢 Model loaded")
+    except Exception as e:  # noqa: BLE001
+        st.error(f"🔴 Model not loaded: {e}")
 
     st.divider()
     st.markdown("### 🕘 Recent analyses")
@@ -191,7 +212,7 @@ st.markdown(
   <h1>🛡️ Real-Life Violence Detection</h1>
   <p>Upload a video and our deep-learning model will tell you whether it contains violence.</p>
   <span class="pill">MobileNetV2</span><span class="pill">BiLSTM</span>
-  <span class="pill">FastAPI</span><span class="pill">93% test accuracy</span>
+  <span class="pill">Streamlit</span><span class="pill">93% test accuracy</span>
 </div>
 """,
     unsafe_allow_html=True,
@@ -215,16 +236,11 @@ with left:
         st.session_state.error = None
         try:
             with st.spinner("Extracting frames and running the model…"):
-                t0 = time.perf_counter()
-                res = call_predict(api_url, uploaded, threshold)
-                res["_roundtrip_s"] = time.perf_counter() - t0
+                res = run_predict(uploaded, threshold)
             st.session_state.result = res
             st.session_state.history.append(
                 {"name": res["filename"], "label": res["label"], "conf": res["confidence"]})
             st.rerun()
-        except requests.exceptions.ConnectionError:
-            st.session_state.result = None
-            st.session_state.error = f"Cannot reach the API at {api_url}. Is the FastAPI server running?"
         except Exception as e:  # noqa: BLE001
             st.session_state.result = None
             st.session_state.error = str(e)
@@ -283,7 +299,7 @@ if res:
     else:
         st.info("Video is too short for a timeline breakdown — showing the overall verdict only.")
 
-    with st.expander("🧾 Raw API response"):
+    with st.expander("🧾 Raw result"):
         st.json({k: v for k, v in res.items() if not k.startswith("_")})
     st.download_button("⬇️ Download report (JSON)",
                        json.dumps({k: v for k, v in res.items() if not k.startswith("_")}, indent=2),

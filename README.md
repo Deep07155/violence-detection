@@ -1,5 +1,15 @@
 # 🛡️ Real-Life Violence Detection — FastAPI + Streamlit
 
+## Run with Streamlit (no API server)
+
+```bash
+pip install -r requirements.txt
+streamlit run streamlit_app.py
+```
+
+To deploy on Streamlit Community Cloud, use `streamlit_app.py` as the main file and Python 3.12. The FastAPI setup described further down is optional.
+
+
 ```
 violence-detection-app/
 ├── backend/            FastAPI + Pydantic service
