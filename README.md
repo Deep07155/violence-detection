@@ -14,14 +14,10 @@ An AI-powered video analysis application that detects violent and non-violent ac
 
 After successful deployment, your services will have separate public URLs.
 
-**Frontend:**
+**Live App:**
 
-https://violence-detection-production-0620619d.up.railway.app/
+https://violence-detection-app.streamlit.app/
 
-
-**Backend API Documentation:**
-
-https://violence-detection-production-7d8990d7.up.railway.app/docs
 
 ## 📌 Table of Contents
 
